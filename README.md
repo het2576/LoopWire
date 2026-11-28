@@ -77,7 +77,16 @@ answer was graded live by the LLM grader.
 | **Recall** (`/recall`) | The next due question. Answer in your own words for an LLM grade, or reveal and grade yourself; shows the reference answer, the source quote and the next review date. |
 | **Log** (`/log`) | Every past dispatch. |
 | **Signal** (`/signal`) | Retention (how much you could still recall when quizzed) and per-content-type click, 👍 and skip rates. |
-| **Settings** (`/settings`) | Your written interests (the cold-start profile) and a code to link Telegram. |
+| **Settings** (`/settings`) | Your written interests (the cold-start profile), and the Telegram link: a QR code to connect, or disconnect. |
+
+**Connecting Telegram is one scan.** Right after Google sign-in the home page
+shows a QR code for a single-use `t.me/loopwirexbot?start=<code>` link. Scanning
+it opens the bot, tapping **Start** links the chat, and the page notices within
+a couple of seconds and flips to connected; no code to copy. On a phone it's an
+**Open in Telegram** button instead. The bot then explains how it works and asks
+what you want to get better at, and your reply becomes the interest profile.
+
+![Connect Telegram by scanning a QR code](docs/screenshots/connect.jpg)
 
 | Recall, graded by the LLM | Signal |
 |---|---|
@@ -171,9 +180,13 @@ call comes from server-side code that has already validated the session, so
 the bridge to FastAPI is a shared secret + `X-User-Id` header pair, not a
 signed JWT: there's nothing for a browser to forge.
 
-- **Telegram linking**: generate an 8-character code on the Settings page
-  (valid 15 minutes) and send `/connect <code>` to the bot. Unlinked chats get a
-  sign-up prompt instead of a silent save.
+- **Telegram linking**: the dashboard mints a single-use 8-character code
+  (15 minutes; a new one revokes the last) and renders it as a QR code for
+  `t.me/<bot>?start=<code>`. Telegram delivers that to the bot as
+  `/start <code>`, which links the chat while the dashboard polls for the
+  result. `/connect <code>` or pasting the bare code still works. Scanning
+  another account's code moves the chat over. Unlinked chats get a sign-in
+  prompt instead of a silent save.
 - **Per-user caps**: 10 saved links/day and 1 dispatch/day, reset at local
   midnight (`APP_TIMEZONE`), so one account can't exhaust shared free-tier
   API quota.
@@ -321,7 +334,8 @@ Served by `backend/app/main.py` and `backend/app/routers/api.py`.
 | `GET` | `/api/recall/next` · `/api/recall/stats` | next due question · retention stats |
 | `POST` | `/api/recall/{id}/review` | grade a typed answer with the LLM (`{"answer": …}`) or record a self-grade (`{"self_verdict": …}`) |
 | `GET` | `/api/me` | the signed-in user's record |
-| `POST` | `/api/connect-code` | an 8-character, 15-minute code for `/connect` in Telegram |
+| `POST` | `/api/connect-code` | a single-use 15-minute code plus its `t.me` deep link (the QR) |
+| `DELETE` | `/api/telegram` | unlink the Telegram chat |
 | `POST` | `/api/auth/upsert-user` | internal-secret only: creates or fetches the user row on first sign-in |
 
 All `/api/*` routes except `upsert-user` require the internal auth bridge
@@ -334,7 +348,8 @@ backend/
   app/
     main.py              FastAPI app: webhook, process-pending, send-digest, signed /r /f /track routes
     routers/api.py       dashboard API, scoped to the signed-in user
-    telegram_bot.py      bot handlers: save, /list, /stats, /quiz, /connect; dedupe and daily caps
+    telegram_bot.py      bot handlers: save, /list, /stats, /quiz, onboarding; dedupe and daily caps
+    telegram_link.py     QR / deep-link codes: issue, redeem, unlink
     url_utils.py         URL classification by hostname, canonicalization, SSRF guard
     extraction.py        article/YouTube/Reddit/GitHub/HN/PDF extraction with real failure reasons
     worker.py            claim-with-lease processing pass: extract → summarize → cards → embed
@@ -371,7 +386,7 @@ docs/screenshots/        README images
 Two layers, both re-runnable. Full numbers, per-row outputs and LLM usage are in
 [backend/evals/REPORT.md](backend/evals/REPORT.md).
 
-**Unit/integration tests**: `cd backend && uv run pytest` runs 104 tests on a real
+**Unit/integration tests**: `cd backend && uv run pytest` runs 118 tests on a real
 Postgres, with no network or LLM. Each v1 bug has a regression test:
 enumerable `/r/<id>`, per-item "opened", dashboard order, read time,
 `vox.com` classified as "social", double-processing, retry storms, HTML

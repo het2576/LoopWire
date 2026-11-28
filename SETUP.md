@@ -27,7 +27,9 @@ for the real Telegram → Supabase → Gemini → Resend flow.
 1. In Telegram, open a chat with **@BotFather**.
 2. Send `/newbot`, give it a name and a unique username (must end in `bot`).
 3. BotFather replies with an API token like `123456789:AAExxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`.
-4. Put that in `backend/.env` as `TELEGRAM_BOT_TOKEN`.
+4. Put that in `backend/.env` as `TELEGRAM_BOT_TOKEN`, and the bot's username
+   (without the `@`) as `TELEGRAM_BOT_USERNAME`. The dashboard's QR code links to
+   `t.me/<that username>`.
 5. Generate three more secrets and add them too (used in sections 5-7 below):
    ```bash
    python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # run three times
@@ -222,7 +224,7 @@ later because your dispatch never arrived.
    `loopwire-api`.
 3. Render will prompt for every env var marked `sync: false` in that file
    before the first deploy. Fill in the values you already collected above:
-   `DATABASE_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`,
+   `DATABASE_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_WEBHOOK_SECRET`,
    `SEND_LOOPWIRE_SECRET`, `PROCESS_PENDING_SECRET`, `GEMINI_API_KEY`,
    `RESEND_API_KEY`, `LOOPWIRE_FROM_EMAIL`.
 4. Generate one more secret for `INTERNAL_AUTH_SECRET`:

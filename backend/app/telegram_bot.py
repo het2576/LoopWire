@@ -7,9 +7,10 @@ chat_ids that aren't linked yet are prompted to sign up and connect.
 
 Commands
 --------
-/start          — welcome message + quick help
+/start [code]   — welcome; with a code (sent automatically when the dashboard's
+                  QR / t.me deep link is opened) it links this chat
 /help           — full command reference
-/connect <code> — link this Telegram chat to a dashboard account
+/connect <code> — manual fallback for linking (a bare pasted code works too)
 /list [n]       — last n saved items (default 10, max 25)
 /pending        — items still awaiting processing
 /delete <id>    — remove a saved item by ID
@@ -33,7 +34,7 @@ import logging
 import re
 
 from sqlalchemy.orm import Session
-from telegram import Update
+from telegram import Bot, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -65,23 +66,29 @@ from app.models import (
     STATUS_SUMMARIZED,
     VERDICT_CORRECT,
     VERDICT_PARTIAL,
-    ConnectionCode,
     RecallCard,
     SavedItem,
     User,
 )
 from app.recall import apply_review, due_cards_query, grade_answer
+from app.telegram_link import LinkOutcome, in_onboarding, looks_like_code, redeem_code
 from app.timeutil import app_tz, local_day_start_utc
 from app.url_utils import canonicalize_url, classify_url, find_first_url
 from app.worker import run_process_pending_cycle
 
 logger = logging.getLogger("loopwire.telegram_bot")
 
-CONNECTION_CODE_TTL_MINUTES = 15
 _processing_user_ids: set[int] = set()
 # Strong refs: asyncio only keeps weak references to tasks, so a fire-and-forget
 # create_task() can be garbage-collected mid-run.
 _background_tasks: set[asyncio.Task] = set()
+
+
+def spawn_background(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
 
 
 async def _process_user_queue(user_id: int) -> None:
@@ -139,9 +146,32 @@ TYPE_LABEL = {
 
 NOT_LINKED_TEXT = (
     "🔒 This Telegram chat isn't connected to a Loopwire account yet\\.\n\n"
-    "Sign in on the dashboard, open *Settings*, and generate a connection "
-    "code — then send `/connect <code>` here\\."
+    "Sign in on the dashboard with Google and scan the QR code — or tap "
+    "*Open in Telegram* if you're on your phone\\. You can also paste the "
+    "8\\-character code here\\."
 )
+
+# Shown in the commands menu (the "/" button) - set once at startup.
+BOT_COMMANDS = [
+    BotCommand("list", "Your latest saved links"),
+    BotCommand("pending", "Links still being read"),
+    BotCommand("quiz", "A recall question on something you read"),
+    BotCommand("search", "Search your saved links"),
+    BotCommand("profile", "What Loopwire tunes your summaries to"),
+    BotCommand("setprofile", "Change your interests"),
+    BotCommand("stats", "What you engage with, by source"),
+    BotCommand("help", "Everything I can do"),
+]
+# The empty-chat intro people see right after scanning the QR code, above
+# Telegram's Start button.
+BOT_DESCRIPTION = (
+    "Loopwire turns the links you save into a short, personal reading dispatch.\n\n"
+    "Send any article, YouTube video, GitHub repo, Reddit or HN thread. I read it, "
+    "summarize it grounded in the source, rank it by what you actually engage with, "
+    "and quiz you later so the key ideas stick.\n\n"
+    "Connect from the dashboard by scanning its QR code."
+)
+BOT_SHORT_DESCRIPTION = "Save links here - get a ranked, summarized reading dispatch."
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -149,6 +179,32 @@ NOT_LINKED_TEXT = (
 def _escape(text: str) -> str:
     """Escape MarkdownV2 special characters."""
     return re.sub(r"([_*\[\]()~`>#+\-=|{}.!\\])", r"\\\1", text)
+
+
+async def configure_bot(bot: Bot) -> None:
+    """Commands menu and intro text. Idempotent; failures only cost polish."""
+    for call in (
+        lambda: bot.set_my_commands(BOT_COMMANDS),
+        lambda: bot.set_my_description(BOT_DESCRIPTION),
+        lambda: bot.set_my_short_description(BOT_SHORT_DESCRIPTION),
+    ):
+        try:
+            await call()
+        except Exception:
+            logger.warning("Bot profile setup call failed", exc_info=True)
+
+
+def _dashboard_button(label: str = "📬 Open my dashboard", path: str = "") -> InlineKeyboardMarkup | None:
+    # Telegram rejects non-public button URLs (http://localhost), which would
+    # fail the whole reply - so local dev simply gets no button.
+    base = get_settings().dashboard_base_url.rstrip("/")
+    if not base.startswith("https://"):
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, url=f"{base}{path}")]])
+
+
+def _first_name(update: Update) -> str:
+    return getattr(update.effective_user, "first_name", None) or "there"
 
 
 def _resolve_user(db: Session, chat_id: int | None) -> User | None:
@@ -187,28 +243,46 @@ def _format_item_line(item: SavedItem, show_summary: bool = False) -> str:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = (
-        "👋 *Welcome to Loopwire\\!*\n\n"
-        "Sign in on the web dashboard first, then connect this chat with "
-        "`/connect <code>` \\(generated on the Settings page\\)\\.\n\n"
-        "Once connected, forward or paste any article or YouTube link and "
-        "I'll queue it for your next dispatch\\.\n\n"
-        "*Quick commands:*\n"
-        "/connect \\<code\\> — link this chat to your account\n"
-        "/list — see your saved items\n"
-        "/pending — items still processing\n"
-        "/profile — view your interest profile\n"
-        "/quiz — test yourself on what you've read\n"
-        "/help — full command reference"
+    # Opening the dashboard's QR / t.me?start=<code> link sends "/start <code>".
+    if context.args:
+        await _link_chat(update, context.args[0])
+        return
+
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    with SessionLocal() as db:
+        user = _resolve_user(db, chat_id)
+        email = user.email if user else None
+
+    if email is None:
+        await update.effective_message.reply_text(
+            f"👋 *Hi {_escape(_first_name(update))}, I'm Loopwire\\.*\n\n"
+            "Send me the links you mean to read later and I'll turn them into a short, "
+            "personal dispatch — summaries grounded in the source, ranked by what you "
+            "actually engage with\\.\n\n"
+            "*To get started:* sign in on the dashboard with Google and scan the QR "
+            "code it shows you\\. That links this chat to your account in one tap\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+            reply_markup=_dashboard_button("🔐 Sign in to Loopwire"),
+        )
+        return
+
+    await update.effective_message.reply_text(
+        f"👋 *Welcome back\\!* This chat saves to `{_escape(email)}`\\.\n\n"
+        "Send me any link to queue it for your next dispatch, or try:\n"
+        "/list — your latest saves\n"
+        "/quiz — a recall question on something you read\n"
+        "/help — everything I can do",
+        parse_mode=ParseMode.MARKDOWN_V2,
+        reply_markup=_dashboard_button(),
     )
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.MARKDOWN_V2)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (
         "📡 *Loopwire Bot — Command Reference*\n\n"
         "*Account*\n"
-        "/connect \\<code\\> — link this chat to your dashboard account\n\n"
+        "Scan the QR code on the dashboard to link this chat — or "
+        "/connect \\<code\\> if you'd rather type it\\.\n\n"
         "*Bookmarks*\n"
         "/list \\[n\\] — last n items \\(default 10, max 25\\)\n"
         "/pending — items waiting to be processed\n"
@@ -234,57 +308,88 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def connect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args:
         await update.effective_message.reply_text(
-            "Usage: `/connect <code>` — get your code from the dashboard's Settings page\\.",
+            "Usage: `/connect <code>` — or just scan the QR code on the dashboard\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        return
+    await _link_chat(update, context.args[0])
+
+
+_LINK_FAILURE_TEXT = {
+    LinkOutcome.UNKNOWN: "❌ I don't recognise that code\\. Refresh the dashboard for a new QR code and scan it again\\.",
+    LinkOutcome.USED: "❌ That code was already used\\. Refresh the dashboard for a new QR code\\.",
+    LinkOutcome.EXPIRED: "⌛ That code expired \\(they last 15 minutes\\)\\. The dashboard shows a fresh one — scan it again\\.",
+}
+
+
+async def _link_chat(update: Update, code: str) -> None:
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    if chat_id is None:
+        return
+    with SessionLocal() as db:
+        result = redeem_code(db, code, chat_id)
+
+    message = update.effective_message
+    if result.outcome in _LINK_FAILURE_TEXT:
+        await message.reply_text(
+            _LINK_FAILURE_TEXT[result.outcome],
+            parse_mode=ParseMode.MARKDOWN_V2,
+            reply_markup=_dashboard_button("🔄 Get a new code", "/settings"),
+        )
+        return
+
+    if result.outcome == LinkOutcome.ALREADY_LINKED:
+        await message.reply_text(
+            f"✅ Already connected to `{_escape(result.email)}` — send me a link anytime\\.",
             parse_mode=ParseMode.MARKDOWN_V2,
         )
         return
 
-    code = context.args[0].strip().upper()
-    chat_id = update.effective_chat.id if update.effective_chat else None
-    if chat_id is None:
+    moved = (
+        "\\(It was linked to a different Loopwire account before — it's moved over\\.\\)\n\n"
+        if result.outcome == LinkOutcome.RELINKED
+        else ""
+    )
+    await message.reply_text(
+        f"✅ *You're connected, {_escape(_first_name(update))}\\!*\n"
+        f"This chat now saves to `{_escape(result.email)}`\\. {moved}\n"
+        "*How it works*\n"
+        "1\\. Send or forward any link — article, YouTube, GitHub, Reddit, HN or PDF\\. "
+        "Add a note after it if you like\\.\n"
+        "2\\. I read it and write a summary grounded in the source\\.\n"
+        "3\\. Your dispatch ranks everything by what you actually open and 👍\\.\n"
+        "4\\. /quiz brings the key ideas back so they stick\\.",
+        parse_mode=ParseMode.MARKDOWN_V2,
+        reply_markup=_dashboard_button(),
+    )
+    if not result.has_profile:
+        await message.reply_text(
+            "One question before your first link: *what do you want to get better at?*\n\n"
+            "Reply in a sentence — e\\.g\\. _“backend engineer learning LLM tooling and "
+            "distributed systems”_ — and I'll tune every summary to it\\. "
+            "Or just send a link to skip\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+
+
+async def _save_onboarding_profile(message, chat_id: int, text: str) -> None:
+    if len(text.split()) < 3:
+        await message.reply_text(
+            "Tell me a little more — a sentence about what you're working on or curious "
+            "about works best. Or send a link to skip."
+        )
         return
-
     with SessionLocal() as db:
-        connection = db.query(ConnectionCode).filter(ConnectionCode.code == code).first()
-
-        if connection is None:
-            await update.effective_message.reply_text(
-                "❌ That code wasn't recognized\\. Double\\-check it on the Settings page\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
+        user = _resolve_user(db, chat_id)
+        if user is None:
             return
-
-        if connection.used_at is not None:
-            await update.effective_message.reply_text(
-                "❌ That code has already been used\\. Generate a new one on the Settings page\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            return
-
-        age = dt.datetime.now(dt.UTC) - connection.created_at
-        if age > dt.timedelta(minutes=CONNECTION_CODE_TTL_MINUTES):
-            await update.effective_message.reply_text(
-                "❌ That code expired\\. Generate a new one on the Settings page\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            return
-
-        user = db.query(User).filter(User.id == connection.user_id).first()
-        already_linked = db.query(User).filter(User.telegram_chat_id == chat_id).first()
-        if already_linked is not None and already_linked.id != user.id:
-            await update.effective_message.reply_text(
-                "❌ This Telegram chat is already connected to a different account\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            return
-
-        user.telegram_chat_id = chat_id
-        connection.used_at = dt.datetime.now(dt.UTC)
+        user.interest_profile_text = text[:1000]
+        user.interest_profile_embedding = None
         db.commit()
-        user_email = user.email
-
-    await update.effective_message.reply_text(
-        f"✅ Connected to *{_escape(user_email)}*\\! Forward any link to start saving\\.",
+    await message.reply_text(
+        f"📌 *Got it\\.* I'll tune your summaries and ranking to:\n_{_escape(text[:300])}_\n\n"
+        "Change it anytime with /setprofile or on the dashboard\\. "
+        "Now send me your first link 👇",
         parse_mode=ParseMode.MARKDOWN_V2,
     )
 
@@ -298,9 +403,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     with SessionLocal() as db:
         user = _resolve_user(db, chat_id)
         if user is None:
-            await message.reply_text(NOT_LINKED_TEXT, parse_mode=ParseMode.MARKDOWN_V2)
-            return
+            linking = not url and looks_like_code(text)
+        else:
+            linking = False
+            onboarding = not url and not user.pending_recall_card_id and in_onboarding(db, user)
+    if user is None:
+        if linking:  # the code typed or pasted without /connect
+            await _link_chat(update, text)
+        else:
+            await message.reply_text(
+                NOT_LINKED_TEXT, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=_dashboard_button("🔐 Sign in to Loopwire")
+            )
+        return
+    if onboarding:
+        await _save_onboarding_profile(message, chat_id, text.strip())
+        return
 
+    with SessionLocal() as db:
+        user = _resolve_user(db, chat_id)
+        if user is None:
+            return
         if not url and user.pending_recall_card_id:
             card_id = user.pending_recall_card_id
             user_id = user.id
@@ -393,9 +515,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             "Use /list to check status\\.",
             parse_mode=ParseMode.MARKDOWN_V2,
         )
-        task = asyncio.create_task(_process_user_queue(owner_id))
-        _background_tasks.add(task)
-        task.add_done_callback(_background_tasks.discard)
+        spawn_background(_process_user_queue(owner_id))
 
 
 async def list_items(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -787,7 +907,11 @@ def build_application() -> Application:
     if not settings.telegram_bot_token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not set - see SETUP.md")
 
-    application = Application.builder().token(settings.telegram_bot_token).build()
+    # post_init only runs under run_polling (local dev, main() below); the
+    # webhook app calls configure_bot itself from the FastAPI lifespan.
+    application = (
+        Application.builder().token(settings.telegram_bot_token).post_init(lambda app: configure_bot(app.bot)).build()
+    )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("connect", connect))

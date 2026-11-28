@@ -11,6 +11,9 @@ class Settings(BaseSettings):
 
     # Telegram
     telegram_bot_token: str = ""
+    # Public @username of the bot (without the @). Used to build the
+    # t.me/<bot>?start=<code> deep link the dashboard renders as a QR code.
+    telegram_bot_username: str = "loopwirexbot"
 
     # LLM
     gemini_api_key: str = ""

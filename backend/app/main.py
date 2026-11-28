@@ -25,7 +25,7 @@ from app.models import (
 )
 from app.routers.api import router as api_router
 from app.scheduler import run_loopwire_cycle
-from app.telegram_bot import build_application
+from app.telegram_bot import build_application, configure_bot, spawn_background
 from app.tracking import PURPOSE_CLICK, PURPOSE_FEEDBACK, PURPOSE_SEND_OPEN, verify
 from app.worker import run_process_pending_cycle
 
@@ -78,6 +78,9 @@ async def lifespan(app: FastAPI):
         telegram_app = build_application()
         await telegram_app.initialize()
         await telegram_app.start()
+        # Commands menu + the intro shown above Start after scanning the QR.
+        # Off the startup path: a slow Telegram call shouldn't delay a cold start.
+        spawn_background(configure_bot(telegram_app.bot))
 
         backend_base = settings.backend_base_url.rstrip("/")
         webhook_url = f"{backend_base}/telegram-webhook"

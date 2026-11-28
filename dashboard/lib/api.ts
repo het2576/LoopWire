@@ -66,6 +66,9 @@ export type Me = {
 export type ConnectionCode = {
   code: string;
   expires_in_minutes: number;
+  expires_at: string;
+  deep_link: string; // https://t.me/<bot>?start=<code>
+  bot_username: string;
 };
 
 export type ProfileStatus = {
