@@ -1,6 +1,3 @@
-import secrets
-import string
-
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
@@ -15,7 +12,6 @@ from app.models import (
     EVENT_FEEDBACK_UP,
     FEEDBACK_EVENTS,
     RECALL_RETIRED,
-    ConnectionCode,
     EngagementEvent,
     LoopwireSend,
     RecallCard,
@@ -41,13 +37,10 @@ from app.schemas import (
     UpsertUserRequest,
     UserOut,
 )
+from app.telegram_link import CODE_TTL, bot_username, deep_link, issue_code, unlink
 from app.worker import run_process_pending_cycle
 
 router = APIRouter(prefix="/api")
-
-CONNECTION_CODE_TTL_MINUTES = 15
-CODE_ALPHABET = string.ascii_uppercase + string.digits
-
 
 def _send_to_out(db: Session, send: LoopwireSend) -> LoopwireSendOut:
     # Order by the persisted dispatch rank - v1 sorted by id here, which threw
@@ -209,10 +202,20 @@ def me(current_user: User = Depends(get_current_user)):
 
 @router.post("/connect-code", response_model=ConnectionCodeOut)
 def create_connection_code(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
-    db.add(ConnectionCode(code=code, user_id=current_user.id))
-    db.commit()
-    return ConnectionCodeOut(code=code, expires_in_minutes=CONNECTION_CODE_TTL_MINUTES)
+    row = issue_code(db, current_user)
+    return ConnectionCodeOut(
+        code=row.code,
+        expires_in_minutes=int(CODE_TTL.total_seconds() // 60),
+        expires_at=row.created_at + CODE_TTL,
+        deep_link=deep_link(row.code),
+        bot_username=bot_username(),
+    )
+
+
+@router.delete("/telegram", response_model=UserOut)
+def disconnect_telegram(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    unlink(db, current_user)
+    return current_user
 
 
 @router.get("/profile-status", response_model=ProfileStatusOut)

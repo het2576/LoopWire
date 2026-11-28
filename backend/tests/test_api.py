@@ -3,7 +3,7 @@ feedback, recall endpoints."""
 
 import datetime as dt
 
-from app.models import LoopwireSend, RecallCard
+from app.models import ConnectionCode, LoopwireSend, RecallCard, User
 from tests.conftest import auth_headers
 
 
@@ -128,3 +128,21 @@ def test_recall_endpoints(client, db, make_user, make_item, monkeypatch):
     assert r["verdict"] == "partial" and r["reference_answer"] == "A" and r["next_due_at"]
     stats = client.get("/api/recall/stats", headers=auth_headers(user)).json()
     assert stats["reviews"] == 1 and stats["retention_rate"] == 0.5
+
+
+def test_connect_code_is_a_deep_link_and_replaces_the_previous_one(client, db, make_user):
+    user = make_user()
+    first = client.post("/api/connect-code", headers=auth_headers(user)).json()
+    second = client.post("/api/connect-code", headers=auth_headers(user)).json()
+    assert second["deep_link"] == f"https://t.me/loopwirexbot?start={second['code']}"
+    assert second["bot_username"] == "loopwirexbot" and second["expires_in_minutes"] == 15
+    codes = [c for (c,) in db.query(ConnectionCode.code).filter(ConnectionCode.user_id == user.id)]
+    assert codes == [second["code"]] and first["code"] != second["code"]
+
+
+def test_disconnect_telegram(client, db, make_user):
+    user = make_user(chat_id=555)
+    body = client.delete("/api/telegram", headers=auth_headers(user)).json()
+    assert body["telegram_chat_id"] is None
+    db.expire_all()
+    assert db.get(User, user.id).telegram_chat_id is None

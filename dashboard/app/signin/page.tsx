@@ -54,7 +54,7 @@ export default function SignInPage() {
         </div>
 
         <p className="mt-4 text-[12px] leading-relaxed text-ink/45">
-          After signing in, connect Telegram from Settings to start saving links.
+          After signing in, scan one QR code to connect Telegram — then send it any link to save.
         </p>
         <p className="mt-2 text-[12px] leading-relaxed text-ink/45">
           Some paywalled articles or videos without captions can&apos;t be summarized — you&apos;ll see them flagged, not silently dropped.

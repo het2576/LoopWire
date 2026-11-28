@@ -69,6 +69,9 @@ class UpsertUserRequest(BaseModel):
 class ConnectionCodeOut(BaseModel):
     code: str
     expires_in_minutes: int
+    expires_at: dt.datetime
+    deep_link: str  # https://t.me/<bot>?start=<code> - rendered as the QR code
+    bot_username: str
 
 
 class ProfileStatusOut(BaseModel):
