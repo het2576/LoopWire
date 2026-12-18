@@ -60,7 +60,7 @@ covers extraction, summary faithfulness, the recall grader and ranking
 3. **Extract.** A pass every 5–10 minutes pulls clean article text (`trafilatura`), video transcripts, or Reddit/GitHub/Hacker News/PDF content. Dead links, paywalls and bot blocks are reported with the real reason.
 4. **Summarize.** Gemini 3.5 Flash-Lite reads the *whole* document (treated as untrusted data) and writes a ≤3-sentence summary, a key takeaway, a relevance note and two recall cards in one call. Read time is computed from the real word count or video length.
 5. **Rank and explain.** Items are ordered by a blend of your written interests and what you've clicked and rated; see [Adaptive personalization](#adaptive-personalization).
-6. **Deliver.** Once a day, everything new is bundled into a dispatch, sent by email and shown on the dashboard, with 👍/👎 on every summarized item.
+6. **Deliver.** Once a day, everything new is bundled into a dispatch, sent by email and shown on the dashboard, with 👍/👎 on every summarized item. You can also rate a link right in Telegram by reacting 👍 or 👎 to it.
 7. **Recall.** A day after you click through to or 👍 an item, its questions unlock. Answer in Telegram (`/quiz`) or on the dashboard's Recall page; your next email reminds you what's due. See [Active recall](#active-recall).
 
 ## Dashboard tour
@@ -133,7 +133,7 @@ cd backend
 uv sync
 uv run python -m app.init_db                         # applies Alembic migrations
 uv run uvicorn app.main:app --reload --port 8000     # API + Telegram webhook + /send-digest + /process-pending
-uv run pytest                                        # 104 tests; needs a Postgres, see tests/conftest.py
+uv run pytest                                        # 125 tests; needs a Postgres, see tests/conftest.py
 ```
 
 ```bash
@@ -165,6 +165,14 @@ status on the dashboard's **Wire** page or with `/list` in Telegram.
 | `/setprofile <text>` | Replaces the profile with a plain-English description of your interests |
 | `/stats` | Engagement by content type: clicks, 👍/👎, skips |
 | `/quiz` | Active recall: asks a due question; reply with your answer and it's graded and rescheduled |
+
+**Rating from Telegram**: react 👍 or 👎 to a link you sent (or to the bot's
+"Saved #N" reply) and it counts exactly like the dashboard buttons: it feeds
+ranking, and a 👍 unlocks that item's recall questions even before it's
+summarized. Take the reaction back to clear the rating. The bot confirms each
+change. Hearts, 🔥 and similar count as 👍; reactions like 🤔 are ignored.
+Links saved before this feature have no message mapping, so rate those on
+the dashboard.
 
 **Getting your dispatch**: a daily cron job (cron-job.org, free) calls
 `POST /send-digest` with an `X-Cron-Key` header. That builds and emails the
@@ -367,7 +375,7 @@ backend/
     auth.py              internal-secret + X-User-Id bridge
     models.py · schemas.py · config.py · db.py · init_db.py
   migrations/            Alembic (Render runs `alembic upgrade head` on start)
-  tests/                 104 tests on real Postgres, no network or LLM
+  tests/                 125 tests on real Postgres, no network or LLM
   evals/                 live evals, datasets, REPORT.md
   scripts/demo_summary.py  regenerate the Real example against any URL
 dashboard/
@@ -386,7 +394,7 @@ docs/screenshots/        README images
 Two layers, both re-runnable. Full numbers, per-row outputs and LLM usage are in
 [backend/evals/REPORT.md](backend/evals/REPORT.md).
 
-**Unit/integration tests**: `cd backend && uv run pytest` runs 118 tests on a real
+**Unit/integration tests**: `cd backend && uv run pytest` runs 125 tests on a real
 Postgres, with no network or LLM. Each v1 bug has a regression test:
 enumerable `/r/<id>`, per-item "opened", dashboard order, read time,
 `vox.com` classified as "social", double-processing, retry storms, HTML

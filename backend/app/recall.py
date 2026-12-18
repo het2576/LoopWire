@@ -26,12 +26,14 @@ from sqlalchemy.orm import Session
 
 from app.llm import generate_structured
 from app.models import (
+    POSITIVE_EVENTS,
     RECALL_ACTIVE,
     RECALL_DORMANT,
     RECALL_RETIRED,
     VERDICT_CORRECT,
     VERDICT_INCORRECT,
     VERDICT_PARTIAL,
+    EngagementEvent,
     RecallCard,
     RecallReview,
     SavedItem,
@@ -81,8 +83,16 @@ def quote_is_grounded(quote: str, source: str) -> bool:
 
 
 def create_cards_for_item(db: Session, item: SavedItem, drafts: list, source_text: str) -> tuple[int, int]:
-    """Persists grounded drafts as dormant cards. Returns (kept, dropped)."""
+    """Persists grounded drafts as dormant cards. Returns (kept, dropped).
+
+    If the item was already upvoted (a 👍 reaction in Telegram can arrive
+    before summarization finishes), the cards start active instead - otherwise
+    that early signal would leave them dormant forever."""
     kept = dropped = 0
+    engaged = db.query(EngagementEvent.id).filter(
+        EngagementEvent.item_id == item.id, EngagementEvent.event_type.in_(POSITIVE_EVENTS)
+    ).first() is not None
+    due_at = _now() + FIRST_REVIEW_DELAY if engaged else None
     for draft in drafts[:MAX_CARDS_PER_ITEM]:
         question = (draft.question or "").strip()
         answer = (draft.answer or "").strip()
@@ -91,7 +101,8 @@ def create_cards_for_item(db: Session, item: SavedItem, drafts: list, source_tex
             dropped += 1
             continue
         db.add(RecallCard(user_id=item.user_id, item_id=item.id, question=question, answer=answer,
-                          evidence_quote=quote, state=RECALL_DORMANT))
+                          evidence_quote=quote, state=RECALL_ACTIVE if engaged else RECALL_DORMANT,
+                          box=0, due_at=due_at))
         kept += 1
     return kept, dropped
 

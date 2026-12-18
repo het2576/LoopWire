@@ -147,6 +147,21 @@ def test_quote_grounding(quote, ok):
     assert quote_is_grounded(quote, SOURCE) is ok
 
 
+def test_cards_start_active_when_item_was_upvoted_before_summarizing(db, make_user, make_item):
+    # A 👍 reaction on the "Saved #N" reply lands before the worker drafts cards.
+    user = make_user()
+    item = make_item(user, status=models.STATUS_PENDING, clean_text=SOURCE)
+    log_event(db, user.id, item.id, models.EVENT_FEEDBACK_UP)
+    create_cards_for_item(db, item, [RecallCardDraft(
+        question="Why plateau?", answer="Comfort repetition",
+        evidence_quote="Most people plateau because they repeat what they can already do comfortably.")], SOURCE)
+    db.commit()
+    card = db.query(models.RecallCard).one()
+    assert card.state == models.RECALL_ACTIVE and card.due_at is not None
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(days=2)
+    assert next_due_card(db, user.id, later).id == card.id
+
+
 def test_cards_activate_on_positive_signal_and_follow_ladder(db, make_user, make_item):
     user = make_user()
     item = make_item(user, clean_text=SOURCE)

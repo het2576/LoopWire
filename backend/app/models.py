@@ -231,6 +231,21 @@ class EngagementEvent(Base):
     item: Mapped["SavedItem"] = relationship(back_populates="engagement_events")
 
 
+class TelegramItemMessage(Base):
+    """Which Telegram messages are about which saved item: the user's own link
+    message and the bot's "Saved #N" reply. A reaction update only carries
+    (chat_id, message_id), so this is how a 👍 reaction finds its item."""
+
+    __tablename__ = "telegram_item_messages"
+
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    item_id: Mapped[int] = mapped_column(
+        ForeignKey("saved_items.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class RecallCard(Base):
     """An active-recall question generated from one saved item, grounded by a
     verbatim evidence quote from the extracted text (checked in code, not
