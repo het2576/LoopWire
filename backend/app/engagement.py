@@ -64,6 +64,17 @@ def log_event(db: Session, user_id: int, item_id: int, event_type: str) -> bool:
     return inserted
 
 
+def clear_feedback(db: Session, item_id: int) -> bool:
+    """Removes a 👍/👎 (e.g. the Telegram reaction was taken back). Returns True
+    if there was one. Cards a 👍 already unlocked stay unlocked."""
+    removed = db.query(EngagementEvent).filter(
+        EngagementEvent.item_id == item_id,
+        EngagementEvent.event_type.in_((EVENT_FEEDBACK_UP, EVENT_FEEDBACK_DOWN)),
+    ).delete(synchronize_session=False)
+    db.commit()
+    return removed > 0
+
+
 def mark_send_opened(db: Session, send_id: int) -> None:
     send = db.get(LoopwireSend, send_id)
     if send is not None and send.opened_at is None:

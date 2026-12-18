@@ -21,6 +21,9 @@ Commands
 /search <q>     — search saved items by title / URL keyword
 /quiz           — active recall: answer a question about something you read
 
+Reacting 👍 / 👎 to a link you sent (or to the bot's "Saved #N" reply) rates
+that item, same as the dashboard buttons; taking the reaction back clears it.
+
 Production runs this via webhook, embedded in the FastAPI app (app/main.py's
 /telegram-webhook route calls build_application() from here and forwards
 each update to it - no always-on process needed). For local dev without
@@ -33,21 +36,33 @@ import datetime as dt
 import logging
 import re
 
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
-from telegram import Bot, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    Bot,
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReactionTypeEmoji,
+    ReplyParameters,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    MessageReactionHandler,
     filters,
 )
 
 from app.config import get_settings
 from app.db import SessionLocal
-from app.engagement import get_stats
+from app.engagement import clear_feedback, get_stats, log_event
 from app.models import (
+    EVENT_FEEDBACK_DOWN,
+    EVENT_FEEDBACK_UP,
     ITEM_TYPE_ARTICLE,
     ITEM_TYPE_GITHUB,
     ITEM_TYPE_HN,
@@ -68,6 +83,7 @@ from app.models import (
     VERDICT_PARTIAL,
     RecallCard,
     SavedItem,
+    TelegramItemMessage,
     User,
 )
 from app.recall import apply_review, due_cards_query, grade_answer
@@ -213,6 +229,46 @@ def _resolve_user(db: Session, chat_id: int | None) -> User | None:
     return db.query(User).filter(User.telegram_chat_id == chat_id).first()
 
 
+# Reactions that count as a rating. Anything else (🤔, 😁, custom emoji, paid
+# stars) is ignored rather than guessed at.
+POSITIVE_REACTIONS = frozenset(
+    {"👍", "❤", "❤️", "❤‍🔥", "🔥", "🥰", "😍", "🤩", "👏", "💯", "⚡", "🏆", "👌", "🙏", "🎉", "🤯", "🆒", "🤝", "😎",
+     "💘", "🫡", "🍾"}
+)
+NEGATIVE_REACTIONS = frozenset({"👎", "💩", "🤮", "🥱", "😴", "🤡", "💔"})
+
+
+def reaction_vote(reactions) -> str | None:
+    """'up', 'down' or None for a message's set of reactions. A thumbs-down
+    wins over anything positive set alongside it."""
+    emojis = {r.emoji for r in reactions or () if isinstance(r, ReactionTypeEmoji)}
+    if emojis & NEGATIVE_REACTIONS:
+        return "down"
+    if emojis & POSITIVE_REACTIONS:
+        return "up"
+    return None
+
+
+def _remember_messages(chat_id: int | None, item_id: int, *messages) -> None:
+    """Records which messages are about this item, so a later reaction on any
+    of them can find it. Never raises: the link is already saved and the user
+    already has their reply, and an exception here would make on_error tell
+    them it was NOT saved."""
+    ids = {m.message_id for m in messages if isinstance(getattr(m, "message_id", None), int)}
+    if chat_id is None or not ids:
+        return
+    try:
+        with SessionLocal() as db:
+            db.execute(
+                pg_insert(TelegramItemMessage)
+                .values([{"chat_id": chat_id, "message_id": mid, "item_id": item_id} for mid in sorted(ids)])
+                .on_conflict_do_nothing()
+            )
+            db.commit()
+    except Exception:
+        logger.exception("Couldn't record message ids for item #%s", item_id)
+
+
 def _format_item_line(item: SavedItem, show_summary: bool = False) -> str:
     """Return a single formatted line (or block) for an item."""
     # item.status tracks processing state (pending/extracted/summarized/
@@ -292,6 +348,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "*Profile*\n"
         "/profile — show current interest profile\n"
         "/setprofile \\<text\\> — update your interests\n\n"
+        "*Rating*\n"
+        "React 👍 or 👎 to a link you sent me \\(or to my *Saved* reply\\) to rate it\\. "
+        "Take the reaction back to clear it\\.\n\n"
         "*Recall*\n"
         "/quiz — get a question about something you read; just reply with your answer\n\n"
         "*Stats*\n"
@@ -448,10 +507,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             db.query(SavedItem).filter(SavedItem.user_id == user.id, SavedItem.canonical_url == canonical).first()
         )
         if existing is not None:
-            await message.reply_text(
+            existing_id = existing.id
+            reply = await message.reply_text(
                 f"🔁 Already saved as *\\#{existing.id}* — {_escape((existing.title or existing.url)[:60])}\\.",
                 parse_mode=ParseMode.MARKDOWN_V2,
             )
+            _remember_messages(chat_id, existing_id, message, reply)
             return
 
         today_start = local_day_start_utc()
@@ -500,21 +561,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     short_url = url[:50] + ("…" if len(url) > 50 else "")
 
     if is_unsupported:
-        await message.reply_text(
+        reply = await message.reply_text(
             f"{type_e} *Saved \\#{item_id}* — Raw link\n"
             f"`{_escape(short_url)}`\n\n"
             "⚠️ This source \\(e\\.g\\. social media\\) can't be extracted, "
             "but the link will appear in your next dispatch\\.",
             parse_mode=ParseMode.MARKDOWN_V2,
         )
+        _remember_messages(chat_id, item_id, message, reply)
     else:
-        await message.reply_text(
+        reply = await message.reply_text(
             f"{type_e} *Saved \\#{item_id}* — {_escape(type_l)}\n"
             f"`{_escape(short_url)}`\n\n"
             "✅ Queued for extraction and summarization\\. "
-            "Use /list to check status\\.",
+            "Use /list to check status\\.\n"
+            "React 👍 or 👎 to this message any time to rate it\\.",
             parse_mode=ParseMode.MARKDOWN_V2,
         )
+        _remember_messages(chat_id, item_id, message, reply)
         spawn_background(_process_user_queue(owner_id))
 
 
@@ -871,6 +935,54 @@ async def _grade_reply(message, user_id: int, card_id: int, answer: str) -> None
 # ── Application setup ─────────────────────────────────────────────────────────
 
 
+REACTION_UNMATCHED_TEXT = (
+    "I can't tell which saved link that message is about. React 👍 or 👎 to a link "
+    "you sent me, or to my \"Saved #…\" reply, or rate it on the dashboard."
+)
+
+
+async def handle_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """👍 / 👎 reactions on a link message (or the bot's "Saved #N" reply)
+    are the same feedback as the dashboard buttons; removing the reaction
+    clears it. Each change gets a short confirmation, so a reaction never
+    disappears into silence."""
+    reaction = update.message_reaction
+    if reaction is None:  # anonymous reaction counts (channels) carry no user
+        return
+    vote = reaction_vote(reaction.new_reaction)
+    if vote == reaction_vote(reaction.old_reaction):
+        return  # e.g. 🤔 → 😁: nothing rating-related changed
+    chat_id = reaction.chat.id
+
+    with SessionLocal() as db:
+        user = _resolve_user(db, chat_id)
+        if user is None:
+            return
+        ref = db.get(TelegramItemMessage, (chat_id, reaction.message_id))
+        item = db.get(SavedItem, ref.item_id) if ref is not None else None
+        if item is None or item.user_id != user.id:
+            text = REACTION_UNMATCHED_TEXT if vote is not None else None
+        else:
+            title = (item.title or item.url)[:60]
+            if vote is None:
+                text = f"↩️ Rating removed for “{title}”." if clear_feedback(db, item.id) else None
+            else:
+                log_event(db, user.id, item.id, EVENT_FEEDBACK_UP if vote == "up" else EVENT_FEEDBACK_DOWN)
+                text = (
+                    f"👍 Got it, more like “{title}” in your dispatch."
+                    if vote == "up"
+                    else f"👎 Got it, less like “{title}”."
+                )
+
+    if text:
+        await context.bot.send_message(
+            chat_id,
+            text,
+            reply_parameters=ReplyParameters(message_id=reaction.message_id, allow_sending_without_reply=True),
+            disable_notification=True,
+        )
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Catch-all so a broken dependency never leaves the user staring at silence.
 
@@ -925,6 +1037,7 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("stats", show_stats))
     application.add_handler(CommandHandler("quiz", quiz))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    application.add_handler(MessageReactionHandler(handle_reaction))
     application.add_error_handler(on_error)
     return application
 

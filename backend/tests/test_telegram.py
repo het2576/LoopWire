@@ -5,13 +5,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from telegram import ReactionTypeEmoji
 
 from app import models, telegram_bot
 from app.recall import GradeResult
 
+_message_ids = iter(range(1000, 10_000))
+
 
 def _update(chat_id: int, text: str):
-    message = SimpleNamespace(text=text, caption=None, reply_text=AsyncMock())
+    reply = SimpleNamespace(message_id=next(_message_ids))
+    message = SimpleNamespace(text=text, caption=None, message_id=next(_message_ids),
+                              reply_text=AsyncMock(return_value=reply))
     return SimpleNamespace(effective_message=message, effective_chat=SimpleNamespace(id=chat_id),
                            effective_user=SimpleNamespace(id=chat_id)), message
 
@@ -205,3 +210,99 @@ async def test_start_without_code_points_unlinked_chats_to_sign_in(db):
     await telegram_bot.start(update, SimpleNamespace(args=[]))
     assert "scan the QR" in _replies(message)[0]
     assert message.reply_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].url == "https://app.test"
+
+
+# ── 👍 / 👎 reactions ──────────────────────────────────────────────────────
+
+
+def _reaction(chat_id: int, message_id: int, old: list[str], new: list[str]):
+    reaction = SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id), message_id=message_id,
+        old_reaction=tuple(ReactionTypeEmoji(e) for e in old),
+        new_reaction=tuple(ReactionTypeEmoji(e) for e in new),
+    )
+    bot = SimpleNamespace(send_message=AsyncMock())
+    return SimpleNamespace(message_reaction=reaction), SimpleNamespace(bot=bot), bot
+
+
+async def _save_link(chat_id: int, url: str = "https://example.com/react"):
+    update, message = _update(chat_id, url)
+    await telegram_bot.handle_message(update, SimpleNamespace(args=[]))
+    return message.message_id, message.reply_text.return_value.message_id
+
+
+def _votes(db) -> list[str]:
+    db.expire_all()
+    return sorted(e.event_type for e in db.query(models.EngagementEvent).all())
+
+
+async def test_thumbs_reaction_rates_the_saved_link(db, make_user):
+    make_user(chat_id=111)
+    link_msg, saved_reply = await _save_link(111)
+    item = db.query(models.SavedItem).one()
+    assert {r.message_id for r in db.query(models.TelegramItemMessage).all()} == {link_msg, saved_reply}
+
+    update, ctx, bot = _reaction(111, saved_reply, [], ["👍"])
+    await telegram_bot.handle_reaction(update, ctx)
+    assert _votes(db) == [models.EVENT_FEEDBACK_UP]
+    assert "more like" in bot.send_message.call_args.args[1]
+
+    # Switching to 👎 on the user's own link message replaces the vote.
+    update, ctx, bot = _reaction(111, link_msg, [], ["👎"])
+    await telegram_bot.handle_reaction(update, ctx)
+    assert _votes(db) == [models.EVENT_FEEDBACK_DOWN]
+
+    # Taking the reaction back clears the rating.
+    update, ctx, bot = _reaction(111, link_msg, ["👎"], [])
+    await telegram_bot.handle_reaction(update, ctx)
+    assert _votes(db) == []
+    assert "removed" in bot.send_message.call_args.args[1]
+    assert db.get(models.SavedItem, item.id) is not None
+
+
+async def test_duplicate_link_message_can_be_rated_too(db, make_user):
+    make_user(chat_id=111)
+    await _save_link(111, "https://example.com/dupe")
+    dupe_msg, dupe_reply = await _save_link(111, "https://example.com/dupe")
+    update, ctx, _ = _reaction(111, dupe_reply, [], ["🔥"])
+    await telegram_bot.handle_reaction(update, ctx)
+    assert _votes(db) == [models.EVENT_FEEDBACK_UP]
+
+
+async def test_reaction_on_unknown_message_explains_instead_of_silence(db, make_user):
+    make_user(chat_id=111)
+    update, ctx, bot = _reaction(111, 42, [], ["👍"])
+    await telegram_bot.handle_reaction(update, ctx)
+    assert "can't tell which saved link" in bot.send_message.call_args.args[1]
+    assert _votes(db) == []
+
+
+async def test_non_rating_reactions_and_unlinked_chats_are_ignored(db, make_user):
+    make_user(chat_id=111)
+    _, saved_reply = await _save_link(111)
+    update, ctx, bot = _reaction(111, saved_reply, [], ["🤔"])
+    await telegram_bot.handle_reaction(update, ctx)
+    bot.send_message.assert_not_called()
+
+    update, ctx, bot = _reaction(222, saved_reply, [], ["👍"])  # a chat with no account
+    await telegram_bot.handle_reaction(update, ctx)
+    bot.send_message.assert_not_called()
+    assert _votes(db) == []
+
+
+async def test_another_users_message_cannot_be_rated(db, make_user):
+    make_user(chat_id=111)
+    _, saved_reply = await _save_link(111)
+    make_user(chat_id=222)
+    # Same message id, different chat: the (chat, message) key doesn't match.
+    update, ctx, bot = _reaction(222, saved_reply, [], ["👍"])
+    await telegram_bot.handle_reaction(update, ctx)
+    assert _votes(db) == []
+    assert "can't tell" in bot.send_message.call_args.args[1]
+
+
+def test_reaction_vote_prefers_thumbs_down():
+    assert telegram_bot.reaction_vote([ReactionTypeEmoji("❤"), ReactionTypeEmoji("👎")]) == "down"
+    assert telegram_bot.reaction_vote([ReactionTypeEmoji("❤")]) == "up"
+    assert telegram_bot.reaction_vote([ReactionTypeEmoji("🤔")]) is None
+    assert telegram_bot.reaction_vote(()) is None
